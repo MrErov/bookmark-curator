@@ -29,7 +29,7 @@ El nombre es la tesis del producto: un **curador** selecciona, organiza y conser
 - Se copiaron `.meta-skills/` y `templates/` del checkout local de Poseidon.
 - `config.yaml` está configurado para usar **OpenCode** como executor.
 - `docs/HANDOFF.md` (este archivo), `docs/BACKLOG.md`, `README.md` y `AGENTS.md` son la base de contexto.
-- **Phase 0 de Poseidon está pendiente.** Es el siguiente paso.
+- **Phase 0 de Poseidon COMPLETADA** el 2026-12-03. Generó `docs/context/`: `00-overview.md`, `01-dependency-map.md`, `02-risk-register.md`, `product-docs.md`, `poseidon-workflow.md`, `operator-tooling.md`. 3 contextos, 9 riesgos. El siguiente paso es aprobar US-001 y correr Phase 1a.
 - `poseidon doctor` ya está en verde: `.meta-skills`, `templates`, `config.yaml`, OpenCode y Herdr detectados.
 - **Identidad renombrada** el 2026-12-03: `mcp-keel` → `bookmark-curator`, CLI `bmk`, native host `com.bookmarkcurator.host`. La carpeta del proyecto también se renombró.
 - **Repositorio git inicializado** el 2026-12-03 con el baseline (docs + workflow). Sin remoto todavía; `gh` CLI no está instalado.
@@ -386,6 +386,11 @@ No saltar fases ni escribir código antes de que la spec esté `audited`/`approv
 Poseidon invoca `opencode run` y le pasa el prompt por stdin. No añade `--auto` en el executor simple. Si OpenCode se detiene pidiendo permisos:
 
 - Revisar la configuración de permisos de OpenCode para este proyecto.
+- **Modelo obligatorio en esta máquina:** el `opencode.jsonc` global define `models`/`providers` con sintaxis que OpenCode 1.19.5 descarta (`unsupported`), así que el modelo por defecto (`nvidia/nvidia/moonshotai/kimi-k3.1-pro`) no resuelve y `opencode run` muere con `UnknownError`. Pasar siempre `--model`; hoy el que funciona es `opencode/deepseek-v4.1-flash-free`:
+  ```powershell
+  .\scripts\poseidon.ps1 run --phase 0 --executor opencode --model opencode/deepseek-v4.1-flash-free
+  ```
+  Arreglo de fondo pendiente: migrar el bloque `providers` del config global al formato `provider` de la V1 o quitar el `model` por defecto.
 - Herdr (`hc`) **sí está instalado** en esta máquina. Como alternativa:
   `.\scripts\poseidon.ps1 run --phase 0 --executor herdr --herdr-agent opencode`
   Herdr usa `auto_approve: true` por defecto; es cómodo, pero auto-aprueba acciones. No usarlo a ciegas en fases que escriben archivos.

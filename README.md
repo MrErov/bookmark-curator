@@ -4,7 +4,7 @@
 
 A curator selects, organizes, and preserves. That is the whole product: an agent reads your bookmark tree, searches it, and proposes a reorganization, but nothing is applied until you review a plan, a snapshot is taken, and the result is verified. **The organizer never deletes a bookmark.**
 
-> **Status: greenfield.** This repository contains the product brief, the Backlog, and the Poseidon / Keel Nav workflow. Implementation starts with Phase 0.
+> **Status: Phase 0 complete.** The repository contains the product brief, the workflow, and the Phase 0 context map (`docs/context/`). No production code yet; the next step is the US-001 spec.
 
 ## Planned capabilities (v1)
 
