@@ -1,0 +1,31 @@
+# Poseidon
+.poseidon/
+.pytest_cache/
+.ruff_cache/
+
+# Go
+bin/
+dist/
+*.exe
+*.test
+
+# Node
+node_modules/
+apps/extension/.output/
+apps/extension/.wxt/
+*.zip
+*.crx
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+bridge.json
+*.pem
+*.key
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

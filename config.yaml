@@ -1,0 +1,19 @@
+# Poseidon Agent configuration for Bookmark Curator.
+# The OpenCode executor uses the provider/model already configured in OpenCode.
+version: 2
+
+default_role: architect
+
+roles:
+  architect:
+    executor: opencode
+  tester:
+    executor: opencode
+
+phase_roles:
+  "0": architect
+  "1a": architect
+  "1b": tester
+  "2": tester
+  "3": tester
+  "4": architect

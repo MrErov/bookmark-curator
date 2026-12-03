@@ -1,0 +1,48 @@
+Bookmark Curator
+Copyright (c) 2026 MrErov and Bookmark Curator contributors
+Licensed under the MIT License (see LICENSE).
+
+Third-party attribution
+=======================
+
+chromium-bookmarks-mcp
+https://github.com/wickes1/chromium-bookmarks-mcp
+Copyright (c) 2026 Wickes1
+Licensed under the MIT License.
+
+Bookmark Curator is an independent implementation, not a fork. Its design is informed
+by three patterns from chromium-bookmarks-mcp:
+
+  1. Native Messaging host registration for Chrome.
+  2. Native Messaging framing between the extension and the host.
+  3. Keeping the MV3 service worker alive with an offscreen document.
+
+No source code from chromium-bookmarks-mcp is included in this repository at
+this time. If code is adapted later, the affected files will retain the
+upstream copyright notice and this NOTICE will be updated.
+
+The MIT License text for the upstream project follows.
+
+---
+
+MIT License
+
+Copyright (c) 2026 Wickes1
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
