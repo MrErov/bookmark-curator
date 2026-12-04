@@ -391,6 +391,10 @@ Poseidon invoca `opencode run` y le pasa el prompt por stdin. No añade `--auto`
   .\scripts\poseidon.ps1 run --phase 0 --executor opencode --model opencode/deepseek-v4.1-flash-free
   ```
   Arreglo de fondo pendiente: migrar el bloque `providers` del config global al formato `provider` de la V1 o quitar el `model` por defecto.
+- **Pitfall: Poseidon pisa el artefacto con el resumen del agente.** El prompt le dice al agente "escribe tu artefacto en `<ruta>`" y el agente lo hace con sus tools, pero al terminar Poseidon guarda el **mensaje final** (un resumen de 3 líneas) sobre esa misma ruta. Resultado: spec/audit/drift de 97 líneas reemplazado por un párrafo. Ocurrió en Phase 1a.
+  - Recuperación: `.\scripts\recover-artifact.ps1 -Artifact specs/US-001.spec.md` lee `opencode.db`, encuentra el último `write`/`edit` de esa ruta y restaura el contenido. `-DryRun` lo imprime.
+  - Aplica a todos los fases con executor local; revisar el tamaño del artefacto después de cada corrida.
+  - Arreglo de fondo (pendiente, repo Poseidon): no sobrescribir un artefacto que el executor local ya escribió.
 - Herdr (`hc`) **sí está instalado** en esta máquina. Como alternativa:
   `.\scripts\poseidon.ps1 run --phase 0 --executor herdr --herdr-agent opencode`
   Herdr usa `auto_approve: true` por defecto; es cómodo, pero auto-aprueba acciones. No usarlo a ciegas en fases que escriben archivos.
