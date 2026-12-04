@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -60,6 +62,20 @@ type Deps struct {
 	Stdout   io.Writer
 	Stderr   io.Writer
 	Stdin    io.Reader
+	Bridge   *bridgeState // set on hello, for NM<->WS forwarding
+}
+
+// bridgeState tracks the WebSocket bridge connection and forwards messages
+// between the WS client (MCP) and the NM connection (Chrome extension).
+type bridgeState struct {
+	mu            sync.Mutex
+	wsConn        net.Conn
+	wsCancel      context.CancelFunc
+	authenticated bool
+	token         string
+	nmWriter      io.Writer
+	listener      net.Listener
+	bridgePath    string
 }
 
 // ManifestPath returns the canonical manifest location inside the data dir.
@@ -209,6 +225,10 @@ func runHost(deps Deps) int {
 	for {
 		_, err := io.ReadFull(stdin, buf)
 		if err == io.EOF {
+			// Clean shutdown: close bridge if exists
+			if deps.Bridge != nil {
+				deps.Bridge.close()
+			}
 			return 0 // Clean shutdown when stdin closes
 		}
 		if err != nil {
@@ -247,6 +267,13 @@ func runHost(deps Deps) int {
 			go runWSBridge(bridgePath, deps)
 
 			continue
+		}
+
+		// Forward NM message to WS if bridge is authenticated
+		if deps.Bridge != nil && deps.Bridge.isAuthenticated() {
+			if err := deps.Bridge.writeToWS(req); err != nil {
+				log.Printf("[host] forward to WS failed: %v", err)
+			}
 		}
 
 		resp := handleHostRequest(req)
@@ -503,6 +530,15 @@ func runWSBridge(bridgePath string, deps Deps) {
 		return
 	}
 
+	// Create bridge state and attach to deps for NM->WS forwarding
+	state := &bridgeState{
+		token:      token,
+		nmWriter:   deps.Stdout,
+		listener:   listener,
+		bridgePath: bridgePath,
+	}
+	deps.Bridge = state
+
 	// Accept connections in background
 	go func() {
 		for {
@@ -510,7 +546,7 @@ func runWSBridge(bridgePath string, deps Deps) {
 			if err != nil {
 				return
 			}
-			go handleWSConnection(conn, token, deps)
+			go state.handleWSConnection(conn)
 		}
 	}()
 
@@ -537,9 +573,183 @@ func updateBridgePort(bridgePath string, port int) error {
 	return os.WriteFile(bridgePath, newData, 0o600)
 }
 
-func handleWSConnection(conn net.Conn, token string, deps Deps) {
-	// Placeholder: will implement auth and message forwarding in later tests
-	conn.Close()
+func (s *bridgeState) handleWSConnection(conn net.Conn) {
+	cancel := func() {}
+	s.mu.Lock()
+	if s.wsConn != nil {
+		s.mu.Unlock()
+		conn.Close()
+		return
+	}
+	// For now, use a simple TCP connection with JSON lines
+	// WebSocket framing can be added later for full protocol support
+	s.wsConn = conn
+	s.wsCancel = cancel
+	s.mu.Unlock()
+
+	// Read first message (must be auth) - expect JSON line
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		log.Printf("[bridge] auth read failed: %v", err)
+		s.close()
+		return
+	}
+
+	var authMsg map[string]any
+	if err := json.Unmarshal(buf[:n], &authMsg); err != nil {
+		s.sendErrorAndClose("invalid auth message")
+		return
+	}
+
+	if authMsg["type"] != "auth" {
+		s.sendErrorAndClose("first message must be auth")
+		return
+	}
+
+	providedToken, _ := authMsg["token"].(string)
+	protoVer, _ := authMsg["protocolVersion"].(float64)
+	if providedToken != s.token {
+		s.sendErrorAndClose("invalid token")
+		return
+	}
+	if protoVer != 1 {
+		s.sendErrorAndClose("unsupported protocol version")
+		return
+	}
+
+	s.mu.Lock()
+	s.authenticated = true
+	s.mu.Unlock()
+
+	// Send auth_ok
+	authOk := map[string]any{"type": "auth_ok", "protocolVersion": 1}
+	authOkData, _ := json.Marshal(authOk)
+	if _, err := conn.Write(append(authOkData, '\n')); err != nil {
+		log.Printf("[bridge] auth_ok write failed: %v", err)
+		s.close()
+		return
+	}
+	log.Printf("[bridge] MCP authenticated")
+
+	// Read loop
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			if err == io.EOF {
+				log.Printf("[bridge] WS closed normally")
+			} else {
+				log.Printf("[bridge] WS read error: %v", err)
+			}
+			break
+		}
+
+		var req map[string]any
+		if err := json.Unmarshal(buf[:n], &req); err != nil {
+			log.Printf("[bridge] unmarshal WS message failed: %v", err)
+			continue
+		}
+
+		// Forward to NM (stdout)
+		if err := s.writeToNM(req); err != nil {
+			log.Printf("[bridge] write to NM failed: %v", err)
+			break
+		}
+	}
+
+	s.close()
+}
+
+func (s *bridgeState) forwardWSToNM(ctx context.Context) {
+	// This is a placeholder - in the full implementation, we'd need a way
+	// to read from NM and forward to WS. For now, the main loop handles NM->WS.
+}
+
+func (s *bridgeState) writeToNM(req map[string]any) error {
+	s.mu.Lock()
+	writer := s.nmWriter
+	s.mu.Unlock()
+
+	if writer == nil {
+		return nil
+	}
+
+	data, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(data)))
+	if _, err := writer.Write(lenBuf); err != nil {
+		return err
+	}
+	if _, err := writer.Write(data); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *bridgeState) isAuthenticated() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authenticated
+}
+
+func (s *bridgeState) writeToWS(req map[string]any) error {
+	s.mu.Lock()
+	conn := s.wsConn
+	s.mu.Unlock()
+
+	if conn == nil {
+		return nil
+	}
+
+	data, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+
+	// Write as JSON line
+	data = append(data, '\n')
+	_, writeErr := conn.Write(data)
+	return writeErr
+}
+
+func (s *bridgeState) sendErrorAndClose(errMsg string) {
+	if s.wsConn != nil {
+		errResp := map[string]any{
+			"type":  "auth_fail",
+			"error": errMsg,
+		}
+		data, _ := json.Marshal(errResp)
+		data = append(data, '\n')
+		_, _ = s.wsConn.Write(data)
+		s.wsConn.Close()
+	}
+	s.close()
+}
+
+func (s *bridgeState) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.wsCancel != nil {
+		s.wsCancel()
+	}
+	if s.wsConn != nil {
+		s.wsConn.Close()
+		s.wsConn = nil
+	}
+	if s.listener != nil {
+		s.listener.Close()
+		s.listener = nil
+	}
+	// Delete bridge.json on shutdown
+	if s.bridgePath != "" {
+		_ = os.Remove(s.bridgePath)
+	}
+	s.authenticated = false
 }
 
 func usage(deps Deps, message string) int {
