@@ -32,6 +32,14 @@ This repository is built with the **Poseidon Agent / Keel Nav** six-phase workfl
 # See docs/HANDOFF.md §15 for details
 .\scripts\poseidon.ps1 doctor
 .\scripts\poseidon.ps1 status
+
+# Always pass --model: the global OpenCode config has an invalid default
+# model, so `opencode run` without it fails. Pick a model from `opencode models`.
+.\scripts\poseidon.ps1 run --phase 0 --executor opencode --model opencode/big-pickle
 ```
 
-Current state: Phase 0 is pending. There is no scaffold or production code yet.
+After each phase, check the artifact size. Poseidon overwrites the artifact with
+the agent's final summary; recover the real file with
+`.\scripts\recover-artifact.ps1 -Artifact specs/<US>.spec.md`.
+
+Current state: Phase 0 complete, US-001 spec written and under Goldfish Audit. There is no production code yet.
