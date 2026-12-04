@@ -13,12 +13,15 @@ import (
 	"io/fs"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -69,7 +72,7 @@ type Deps struct {
 // between the WS client (MCP) and the NM connection (Chrome extension).
 type bridgeState struct {
 	mu            sync.Mutex
-	wsConn        net.Conn
+	wsConn        *websocket.Conn
 	wsCancel      context.CancelFunc
 	authenticated bool
 	token         string
@@ -574,22 +577,51 @@ func updateBridgePort(bridgePath string, port int) error {
 }
 
 func (s *bridgeState) handleWSConnection(conn net.Conn) {
-	cancel := func() {}
 	s.mu.Lock()
 	if s.wsConn != nil {
 		s.mu.Unlock()
 		conn.Close()
 		return
 	}
-	// For now, use a simple TCP connection with JSON lines
-	// WebSocket framing can be added later for full protocol support
-	s.wsConn = conn
-	s.wsCancel = cancel
+
+	// Upgrade to WebSocket using gorilla/websocket
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true }, // localhost only
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+	}
+
+	// Create a fake HTTP request for the upgrade
+	// We need to construct a minimal HTTP request to satisfy the upgrader
+	req, err := http.NewRequest("GET", "/", nil)
+	if err != nil {
+		log.Printf("[bridge] failed to create HTTP request: %v", err)
+		s.mu.Unlock()
+		conn.Close()
+		return
+	}
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+
+	// Use a custom response writer that wraps the net.Conn
+	rw := &wsResponseWriter{conn: conn, header: http.Header{}}
+
+	wsConn, err := upgrader.Upgrade(rw, req, nil)
+	if err != nil {
+		log.Printf("[bridge] WS upgrade failed: %v", err)
+		s.mu.Unlock()
+		conn.Close()
+		return
+	}
+
+	s.wsConn = wsConn
+	s.wsCancel = func() {}
 	s.mu.Unlock()
 
-	// Read first message (must be auth) - expect JSON line
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
+	// Read first message (must be auth)
+	_, msg, err := wsConn.ReadMessage()
 	if err != nil {
 		log.Printf("[bridge] auth read failed: %v", err)
 		s.close()
@@ -597,7 +629,7 @@ func (s *bridgeState) handleWSConnection(conn net.Conn) {
 	}
 
 	var authMsg map[string]any
-	if err := json.Unmarshal(buf[:n], &authMsg); err != nil {
+	if err := json.Unmarshal(msg, &authMsg); err != nil {
 		s.sendErrorAndClose("invalid auth message")
 		return
 	}
@@ -625,7 +657,7 @@ func (s *bridgeState) handleWSConnection(conn net.Conn) {
 	// Send auth_ok
 	authOk := map[string]any{"type": "auth_ok", "protocolVersion": 1}
 	authOkData, _ := json.Marshal(authOk)
-	if _, err := conn.Write(append(authOkData, '\n')); err != nil {
+	if err := wsConn.WriteMessage(websocket.TextMessage, authOkData); err != nil {
 		log.Printf("[bridge] auth_ok write failed: %v", err)
 		s.close()
 		return
@@ -634,9 +666,9 @@ func (s *bridgeState) handleWSConnection(conn net.Conn) {
 
 	// Read loop
 	for {
-		n, err := conn.Read(buf)
+		_, msg, err := wsConn.ReadMessage()
 		if err != nil {
-			if err == io.EOF {
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure) {
 				log.Printf("[bridge] WS closed normally")
 			} else {
 				log.Printf("[bridge] WS read error: %v", err)
@@ -645,7 +677,7 @@ func (s *bridgeState) handleWSConnection(conn net.Conn) {
 		}
 
 		var req map[string]any
-		if err := json.Unmarshal(buf[:n], &req); err != nil {
+		if err := json.Unmarshal(msg, &req); err != nil {
 			log.Printf("[bridge] unmarshal WS message failed: %v", err)
 			continue
 		}
@@ -696,12 +728,30 @@ func (s *bridgeState) isAuthenticated() bool {
 	return s.authenticated
 }
 
+// wsResponseWriter wraps a net.Conn to satisfy http.ResponseWriter for websocket upgrade
+type wsResponseWriter struct {
+	conn   net.Conn
+	header http.Header
+}
+
+func (rw *wsResponseWriter) Header() http.Header {
+	return rw.header
+}
+
+func (rw *wsResponseWriter) Write(buf []byte) (int, error) {
+	return rw.conn.Write(buf)
+}
+
+func (rw *wsResponseWriter) WriteHeader(statusCode int) {
+	// Status is written by the upgrader; we just pass through
+}
+
 func (s *bridgeState) writeToWS(req map[string]any) error {
 	s.mu.Lock()
-	conn := s.wsConn
+	wsConn := s.wsConn
 	s.mu.Unlock()
 
-	if conn == nil {
+	if wsConn == nil {
 		return nil
 	}
 
@@ -710,22 +760,22 @@ func (s *bridgeState) writeToWS(req map[string]any) error {
 		return err
 	}
 
-	// Write as JSON line
-	data = append(data, '\n')
-	_, writeErr := conn.Write(data)
-	return writeErr
+	return wsConn.WriteMessage(websocket.TextMessage, data)
 }
 
 func (s *bridgeState) sendErrorAndClose(errMsg string) {
-	if s.wsConn != nil {
+	s.mu.Lock()
+	wsConn := s.wsConn
+	s.mu.Unlock()
+
+	if wsConn != nil {
 		errResp := map[string]any{
 			"type":  "auth_fail",
 			"error": errMsg,
 		}
 		data, _ := json.Marshal(errResp)
-		data = append(data, '\n')
-		_, _ = s.wsConn.Write(data)
-		s.wsConn.Close()
+		_ = wsConn.WriteMessage(websocket.TextMessage, data)
+		wsConn.Close()
 	}
 	s.close()
 }
