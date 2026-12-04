@@ -36,6 +36,11 @@ func newFakeRegistry() *fakeRegistry {
 	return &fakeRegistry{entries: make(map[string]string)}
 }
 
+// NewFakeRegistry returns a new fake registry for testing.
+func NewFakeRegistry() *fakeRegistry {
+	return newFakeRegistry()
+}
+
 func (f *fakeRegistry) SetDefault(key, value string) error {
 	f.entries[key] = value
 	f.sets = append(f.sets, registrySet{key: key, value: value})
