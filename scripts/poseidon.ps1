@@ -34,6 +34,14 @@ if (-not (Test-Path -LiteralPath $python)) {
 }
 
 $env:PYTHONIOENCODING = 'utf-8'
+
+# The Go installer directory may be newer than the session that launched
+# OpenCode. Prepend it so nested executors inherit a working `go` command.
+$goBin = Join-Path $env:LOCALAPPDATA 'Programs\go\bin'
+if ((Test-Path -LiteralPath (Join-Path $goBin 'go.exe')) -and ($env:PATH -notlike "*$goBin*")) {
+    $env:PATH = "$goBin;$env:PATH"
+}
+
 Push-Location -LiteralPath $repoRoot
 try {
     & $python -m poseidon.main @PoseidonArgs
