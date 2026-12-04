@@ -1,4 +1,4 @@
-import type { PingRequest, PingResponse, NativeMessage } from './types';
+import type { PingRequest, PingResponse, NativeMessage, HelloMessage } from './types';
 
 const HOST_NAME = 'com.bookmarkcurator.host';
 
@@ -14,6 +14,14 @@ export function connect(): void {
     port.onMessage.addListener(handleMessage);
     port.onDisconnect.addListener(handleDisconnect);
     console.log('[Bookmark Curator] Connected to native host');
+
+    // Send hello message with extension ID and version (required by US-003 host)
+    const hello: HelloMessage = {
+      type: 'hello',
+      extensionId: chrome.runtime.id,
+      version: chrome.runtime.getManifest().version,
+    };
+    port.postMessage(hello);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (msg.includes('Specified native messaging host not found')) {

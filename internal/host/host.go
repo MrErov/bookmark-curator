@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -312,6 +313,15 @@ func runHost(deps Deps) int {
 		var req map[string]any
 		if err := json.Unmarshal(msgBuf, &req); err != nil {
 			return fail(deps, fmt.Errorf("unmarshal: %w", err))
+		}
+
+		// Handle "hello" message (no id, no method, type="hello")
+		if msgType, _ := req["type"].(string); msgType == "hello" {
+			extID, _ := req["extensionId"].(string)
+			extVersion, _ := req["version"].(string)
+			log.Printf("[host] hello from extension %s v%s", extID, extVersion)
+			// No response for hello
+			continue
 		}
 
 		resp := handleHostRequest(req)

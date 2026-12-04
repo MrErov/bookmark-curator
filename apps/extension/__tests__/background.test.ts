@@ -13,6 +13,7 @@ const mockRuntime = {
   lastError: null,
   onConnectExternal: { addListener: vi.fn() },
   id: 'test-extension-id',
+  getManifest: vi.fn().mockReturnValue({ version: '0.1.0' }),
 };
 
 const mockAction = {
@@ -117,12 +118,13 @@ describe('Background Native Messaging', () => {
 
     const pingPromise = sendPing();
 
-    // Simulate host response
-    expect(port.postMessage).toHaveBeenCalledWith(
+    // First call is hello, second is ping
+    expect(port.postMessage).toHaveBeenCalledTimes(2);
+    expect(port.postMessage.mock.calls[1]).toEqual([
       expect.objectContaining({ type: 'request', method: 'ping' })
-    );
+    ]);
 
-    const sentMessage = port.postMessage.mock.calls[0][0];
+    const sentMessage = port.postMessage.mock.calls[1][0];
     handleMessage({
       id: sentMessage.id,
       type: 'response',
@@ -142,6 +144,7 @@ describe('Background Native Messaging', () => {
     const { sendPing } = await import('../lib/host');
 
     const pingPromise = sendPing();
+    // Hello is sent, but no response - should timeout
     vi.advanceTimersByTime(6000);
     const result = await pingPromise;
 

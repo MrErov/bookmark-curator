@@ -22,3 +22,9 @@ export interface PingResponse extends NativeMessage {
     chromeVersion: string;
   };
 }
+
+export interface HelloMessage {
+  type: 'hello';
+  extensionId: string;
+  version: string;
+}
