@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -322,7 +323,6 @@ func runMCP(deps Deps) int {
 
 	stale := false
 	if pid > 0 {
-		// Check if process exists
 		if _, err := os.FindProcess(int(pid)); err != nil {
 			stale = true
 		}
@@ -335,10 +335,86 @@ func runMCP(deps Deps) int {
 		return 3
 	}
 
-	// TODO: Connect WS, auth, forward stdin/stdout
-	// For now, just return success to make test pass
-	fmt.Fprintf(stderr(deps), "MCP not fully implemented yet\n")
-	return 1
+	port, _ := bridge["port"].(float64)
+	token, _ := bridge["token"].(string)
+
+	// Connect to WebSocket
+	wsURL := fmt.Sprintf("ws://127.0.0.1:%d", int(port))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return fail(deps, fmt.Errorf("WS dial: %w", err))
+	}
+	defer conn.Close()
+
+	// Authenticate
+	authMsg := map[string]any{
+		"type":           "auth",
+		"token":          token,
+		"protocolVersion": 1,
+	}
+	if err := conn.WriteJSON(authMsg); err != nil {
+		return fail(deps, fmt.Errorf("auth write: %w", err))
+	}
+
+	var authResp map[string]any
+	if err := conn.ReadJSON(&authResp); err != nil {
+		return fail(deps, fmt.Errorf("auth read: %w", err))
+	}
+	if authResp["type"] != "auth_ok" {
+		errMsg, _ := authResp["error"].(string)
+		return fail(deps, fmt.Errorf("auth failed: %s", errMsg))
+	}
+
+	log.Printf("[mcp] authenticated, starting bridge")
+
+	// Forward stdin -> WS, WS -> stdout
+	errChan := make(chan error, 2)
+
+	// stdin -> WS
+	go func() {
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			var req map[string]any
+			if err := json.Unmarshal(line, &req); err != nil {
+				log.Printf("[mcp] invalid stdin JSON: %v", err)
+				continue
+			}
+			if err := conn.WriteJSON(req); err != nil {
+				errChan <- fmt.Errorf("WS write: %w", err)
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			errChan <- fmt.Errorf("stdin scan: %w", err)
+		}
+	}()
+
+	// WS -> stdout
+	go func() {
+		for {
+			var resp map[string]any
+			if err := conn.ReadJSON(&resp); err != nil {
+				if websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+					return
+				}
+				errChan <- fmt.Errorf("WS read: %w", err)
+				return
+			}
+			data, _ := json.Marshal(resp)
+			fmt.Println(string(data))
+		}
+	}()
+
+	select {
+	case err := <-errChan:
+		return fail(deps, err)
+	case <-ctx.Done():
+		return 0
+	}
 }
 
 func writeManifest(path string, manifest Manifest) error {
