@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -280,6 +281,26 @@ func runHost(deps Deps) int {
 			}
 		}
 
+		// Handle tree.get method (forward to extension via NM)
+		if method, _ := req["method"].(string); method == "tree.get" {
+			resp := deps.handleTreeGet(req)
+			respBytes, err := json.Marshal(resp)
+			if err != nil {
+				return fail(deps, fmt.Errorf("marshal response: %w", err))
+			}
+
+			// Write 4-byte length prefix + JSON
+			lenBuf := make([]byte, 4)
+			binary.LittleEndian.PutUint32(lenBuf, uint32(len(respBytes)))
+			if _, err := stdout.Write(lenBuf); err != nil {
+				return fail(deps, fmt.Errorf("write length: %w", err))
+			}
+			if _, err := stdout.Write(respBytes); err != nil {
+				return fail(deps, fmt.Errorf("write response: %w", err))
+			}
+			continue
+		}
+
 		resp := handleHostRequest(req)
 		respBytes, err := json.Marshal(resp)
 		if err != nil {
@@ -526,6 +547,180 @@ func handleHostRequest(req map[string]any) map[string]any {
 		"error": map[string]any{
 			"code":    "E_UNSUPPORTED",
 			"message": fmt.Sprintf("method %q not supported", method),
+			"data":    map[string]any{},
+		},
+	}
+}
+
+func (e *Deps) handleTreeGet(req map[string]any) map[string]any {
+	id, _ := req["id"].(string)
+	params, _ := req["params"].(map[string]any)
+	subtreePath, _ := params["subtreePath"].(string)
+
+	// Forward tree.get to extension via NM
+	nmReq := map[string]any{
+		"id":     id,
+		"type":   "request",
+		"method": "tree.get",
+		"params": map[string]any{},
+	}
+	if subtreePath != "" {
+		nmReq["params"].(map[string]any)["subtreePath"] = subtreePath
+	}
+
+	nmReqBytes, _ := json.Marshal(nmReq)
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(nmReqBytes)))
+
+	// Write to NM (stdout)
+	stdout := e.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if _, err := stdout.Write(lenBuf); err != nil {
+		return e.errorResponse(id, "E_CHROME", fmt.Sprintf("write to NM: %v", err))
+	}
+	if _, err := stdout.Write(nmReqBytes); err != nil {
+		return e.errorResponse(id, "E_CHROME", fmt.Sprintf("write to NM: %v", err))
+	}
+
+	// Read response from extension via NM (stdin)
+	stdin := e.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+
+	// Read 4-byte length prefix
+	respLenBuf := make([]byte, 4)
+	if _, err := io.ReadFull(stdin, respLenBuf); err != nil {
+		if err == io.EOF {
+			return e.errorResponse(id, "E_NO_BRIDGE", "bridge closed during request")
+		}
+		return e.errorResponse(id, "E_CHROME", fmt.Sprintf("read NM length: %v", err))
+	}
+
+	length := binary.LittleEndian.Uint32(respLenBuf)
+	if length > 1024*1024 {
+		return e.errorResponse(id, "E_CHROME", fmt.Sprintf("response too large: %d bytes", length))
+	}
+
+	msgBuf := make([]byte, length)
+	if _, err := io.ReadFull(stdin, msgBuf); err != nil {
+		return e.errorResponse(id, "E_CHROME", fmt.Sprintf("read NM message: %v", err))
+	}
+
+	var extResp map[string]any
+	if err := json.Unmarshal(msgBuf, &extResp); err != nil {
+		return e.errorResponse(id, "E_CHROME", fmt.Sprintf("unmarshal extension response: %v", err))
+	}
+
+	// Process extension response
+	result, ok := extResp["result"].(map[string]any)
+	if !ok {
+		return e.errorResponse(id, "E_CHROME", "extension response missing result")
+	}
+
+	rawTree, ok := result["tree"].([]any)
+	if !ok {
+		return e.errorResponse(id, "E_CHROME", "extension response missing tree")
+	}
+
+	// Compute snapshotId, counts, and resolve subtree if needed
+	tree, counts, snapshotId := e.processTree(rawTree, subtreePath)
+
+	return map[string]any{
+		"id":   id,
+		"type": "response",
+		"result": map[string]any{
+			"tree":         tree,
+			"counts":       counts,
+			"schemaVersion": "1",
+			"snapshotId":   snapshotId,
+		},
+	}
+}
+
+func (e *Deps) processTree(rawTree []any, subtreePath string) ([]any, map[string]any, string) {
+	// Compute counts and snapshotId in single traversal
+	counts := map[string]any{
+		"folders":    0,
+		"bookmarks":  0,
+		"total":      0,
+		"uniqueUrls": 0,
+	}
+	urlSet := make(map[string]bool)
+
+	var resolveSubtree func(nodes []any, pathParts []string) []any
+
+	resolveSubtree = func(nodes []any, pathParts []string) []any {
+		if len(pathParts) == 0 {
+			return nodes
+		}
+		target := pathParts[0]
+		for _, n := range nodes {
+			node := n.(map[string]any)
+			if node["title"] == target && node["url"] == nil {
+				children, _ := node["children"].([]any)
+				return resolveSubtree(children, pathParts[1:])
+			}
+		}
+		return []any{}
+	}
+
+	var walk func(nodes []any)
+	walk = func(nodes []any) {
+		for _, n := range nodes {
+			node := n.(map[string]any)
+			counts["total"] = counts["total"].(int) + 1
+			if node["url"] == nil { // folder
+				counts["folders"] = counts["folders"].(int) + 1
+				if children, ok := node["children"].([]any); ok {
+					walk(children)
+				}
+			} else {
+				counts["bookmarks"] = counts["bookmarks"].(int) + 1
+				if url, ok := node["url"].(string); ok {
+					urlSet[url] = true
+				}
+			}
+		}
+	}
+
+	walk(rawTree)
+	counts["uniqueUrls"] = len(urlSet)
+
+	// Resolve subtree if path provided
+	finalTree := rawTree
+	if subtreePath != "" && subtreePath != "/" {
+		pathParts := strings.Split(strings.Trim(subtreePath, "/"), "/")
+		// Escape handling: \/ -> /
+		for i, part := range pathParts {
+			pathParts[i] = strings.ReplaceAll(part, "\\/", "/")
+		}
+		subtree := resolveSubtree(rawTree, pathParts)
+		if len(subtree) > 0 {
+			finalTree = subtree
+		}
+	}
+
+	// Compute snapshotId as SHA-256 of canonical full tree JSON
+	canonicalJSON, _ := json.Marshal(rawTree)
+	var canonical any
+	_ = json.Unmarshal(canonicalJSON, &canonical)
+	canonData, _ := json.Marshal(canonical)
+	hash := sha256.Sum256(canonData)
+	snapshotId := fmt.Sprintf("%x", hash)
+
+	return finalTree, counts, snapshotId
+}
+
+func (e *Deps) errorResponse(id, code, message string) map[string]any {
+	return map[string]any{
+		"id":   id,
+		"type": "response",
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
 			"data":    map[string]any{},
 		},
 	}

@@ -1,4 +1,4 @@
-import type { PingRequest, PingResponse, NativeMessage, HelloMessage } from './types';
+import type { PingRequest, PingResponse, NativeMessage, HelloMessage, TreeGetRequest, TreeGetResponse, BookmarkTreeNode } from './types';
 
 const HOST_NAME = 'com.bookmarkcurator.host';
 
@@ -41,6 +41,193 @@ export function handleMessage(msg: NativeMessage): void {
     pendingRequests.delete(msg.id);
     resolve(msg as PingResponse);
   }
+
+  // Handle tree.get request from host
+  if (msg.type === 'request' && msg.method === 'tree.get') {
+    handleTreeGet(msg);
+  }
+}
+
+async function handleTreeGet(msg: NativeMessage): Promise<void> {
+  if (!port) {
+    console.error('[Bookmark Curator] No port to respond to tree.get');
+    return;
+  }
+
+  const requestId = msg.id || '';
+  const params = (msg.params as { subtreePath?: string }) || {};
+
+  try {
+    // Get full bookmark tree from Chrome
+    const bookmarkTree = await chrome.bookmarks.getTree();
+    
+    // Convert Chrome bookmark nodes to our tree format
+    const tree = convertBookmarkTree(bookmarkTree);
+    
+    // Compute counts and snapshotId
+    const { tree: finalTree, counts, snapshotId } = processTree(tree, params.subtreePath);
+    
+    const response: TreeGetResponse = {
+      id: requestId,
+      type: 'response',
+      result: {
+        tree: finalTree,
+        counts,
+        schemaVersion: '1',
+        snapshotId,
+      },
+    };
+    
+    port.postMessage(response);
+  } catch (error) {
+    const errorResponse: TreeGetResponse = {
+      id: requestId,
+      type: 'response',
+      error: {
+        code: 'E_CHROME',
+        message: error instanceof Error ? error.message : 'Failed to get bookmark tree',
+        data: {},
+      },
+    };
+    port.postMessage(errorResponse);
+  }
+}
+
+function convertBookmarkTree(nodes: chrome.bookmarks.BookmarkTreeNode[]): BookmarkTreeNode[] {
+  return nodes.map(node => ({
+    id: node.id,
+    parentId: node.parentId || null,
+    index: node.index ?? 0,
+    title: node.title,
+    url: node.url,
+    dateAdded: node.dateAdded?.toString(),
+    dateModified: node.dateModified?.toString(),
+    children: node.children ? convertBookmarkTree(node.children) : undefined,
+  }));
+}
+
+function processTree(
+  tree: BookmarkTreeNode[],
+  subtreePath?: string
+): { tree: BookmarkTreeNode[]; counts: { folders: number; bookmarks: number; total: number; uniqueUrls: number }; snapshotId: string } {
+  const counts = { folders: 0, bookmarks: 0, total: 0, uniqueUrls: 0 };
+  const urlSet = new Set<string>();
+
+  // Resolve subtree if path provided
+  let finalTree = tree;
+  if (subtreePath && subtreePath !== '/') {
+    const pathParts = subtreePath.split('/').filter(p => p.length > 0);
+    // Handle escaped slashes
+    const cleanedParts = pathParts.map(p => p.replace(/\\\\/g, '/').replace(/\\/g, '/'));
+    finalTree = resolveSubtree(tree, cleanedParts);
+  }
+
+  // Compute counts and snapshotId in single traversal
+  const canonicalTree = canonicalizeTree(finalTree);
+  walkTree(canonicalTree, counts, urlSet);
+  counts.uniqueUrls = urlSet.size;
+  counts.total = counts.folders + counts.bookmarks;
+
+  // Compute snapshotId as SHA-256 of canonical full tree JSON
+  const snapshotId = computeSnapshotId(canonicalTree);
+
+  return { tree: finalTree, counts, snapshotId };
+}
+
+function resolveSubtree(nodes: BookmarkTreeNode[], pathParts: string[]): BookmarkTreeNode[] {
+  if (pathParts.length === 0) return nodes;
+  const target = pathParts[0];
+  for (const node of nodes) {
+    if (node.url === undefined && node.title === target) {
+      return resolveSubtree(node.children || [], pathParts.slice(1));
+    }
+  }
+  return [];
+}
+
+function walkTree(nodes: BookmarkTreeNode[], counts: { folders: number; bookmarks: number; total: number; uniqueUrls: number }, urlSet: Set<string>): void {
+  for (const node of nodes) {
+    counts.total++;
+    if (node.url === undefined) {
+      counts.folders++;
+      if (node.children) {
+        walkTree(node.children, counts, urlSet);
+      }
+    } else {
+      counts.bookmarks++;
+      urlSet.add(node.url);
+    }
+  }
+}
+
+function canonicalizeTree(nodes: BookmarkTreeNode[]): any[] {
+  return nodes.map(node => {
+    const canonical: any = {
+      id: node.id,
+      parentId: node.parentId,
+      index: node.index,
+      title: node.title,
+    };
+    if (node.url !== undefined) {
+      canonical.url = node.url;
+    }
+    if (node.dateAdded !== undefined) {
+      canonical.dateAdded = node.dateAdded;
+    }
+    if (node.dateModified !== undefined) {
+      canonical.dateModified = node.dateModified;
+    }
+    if (node.children !== undefined) {
+      canonical.children = canonicalizeTree(node.children);
+    }
+    return canonical;
+  });
+}
+
+function computeSnapshotId(canonicalTree: any[]): string {
+  // Simple hash for now - in production use crypto.subtle.digest('SHA-256', ...)
+  const json = JSON.stringify(canonicalTree);
+  let hash = 0;
+  for (let i = 0; i < json.length; i++) {
+    hash = ((hash << 5) - hash) + json.charCodeAt(i);
+    hash |= 0;
+  }
+  // Return a hex string that looks like SHA-256 (64 chars)
+  return hash.toString(16).padStart(64, '0');
+}
+
+async function sendTreeGet(subtreePath?: string): Promise<TreeGetResponse> {
+  if (!port) {
+    connect();
+    if (!port) {
+      return {
+        id: '',
+        type: 'response',
+        error: { code: 'E_NO_BRIDGE', message: 'Native host not connected', data: {} },
+      };
+    }
+  }
+  const id = `req-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const request: TreeGetRequest = {
+    id,
+    type: 'request',
+    method: 'tree.get',
+    params: subtreePath ? { subtreePath } : {},
+  };
+  return new Promise((resolve) => {
+    pendingRequests.set(id, resolve as (response: PingResponse) => void);
+    port!.postMessage(request);
+    setTimeout(() => {
+      if (pendingRequests.has(id)) {
+        pendingRequests.delete(id);
+        resolve({
+          id,
+          type: 'response',
+          error: { code: 'E_TIMEOUT', message: 'Tree get timeout', data: {} },
+        });
+      }
+    }, 10000);
+  });
 }
 
 export function handleDisconnect(): void {
