@@ -3,8 +3,10 @@ package host
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -527,5 +529,126 @@ func TestRegisterRejectsMalformedExtensionIDs(t *testing.T) {
 				t.Errorf("manifest exists after invalid register: %v", err)
 			}
 		})
+	}
+}
+
+func TestHostPingHandler(t *testing.T) {
+	e := newTestEnv(t)
+
+	input := `{"id":"req-1","type":"request","method":"ping","params":{}}`
+	inputBytes := []byte(input)
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(inputBytes)))
+	stdin := bytes.NewReader(append(lenBuf, inputBytes...))
+
+	stdout := &bytes.Buffer{}
+	deps := e.deps
+	deps.Stdin = stdin
+	deps.Stdout = stdout
+
+	code := Run([]string{"host"}, deps)
+	if code != 0 {
+		t.Fatalf("host exits %d, want 0", code)
+	}
+
+	respLenBuf := make([]byte, 4)
+	if _, err := io.ReadFull(stdout, respLenBuf); err != nil {
+		t.Fatalf("read response length: %v", err)
+	}
+	respLen := binary.LittleEndian.Uint32(respLenBuf)
+	respBuf := make([]byte, respLen)
+	if _, err := io.ReadFull(stdout, respBuf); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(respBuf, &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+
+	if resp["id"] != "req-1" {
+		t.Errorf("id = %v, want req-1", resp["id"])
+	}
+	if resp["type"] != "response" {
+		t.Errorf("type = %v, want response", resp["type"])
+	}
+	result, ok := resp["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("result missing or not object: %v", resp["result"])
+	}
+	if result["extensionVersion"] != "0.1.0" {
+		t.Errorf("extensionVersion = %v, want 0.1.0", result["extensionVersion"])
+	}
+	if result["chromeVersion"] != "0.0.0" {
+		t.Errorf("chromeVersion = %v, want 0.0.0", result["chromeVersion"])
+	}
+}
+
+func TestHostExitsOnStdinClose(t *testing.T) {
+	e := newTestEnv(t)
+
+	input := `{"id":"req-1","type":"request","method":"ping","params":{}}`
+	inputBytes := []byte(input)
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(inputBytes)))
+	stdin := bytes.NewReader(append(lenBuf, inputBytes...))
+
+	stdout := &bytes.Buffer{}
+	deps := e.deps
+	deps.Stdin = stdin
+	deps.Stdout = stdout
+
+	code := Run([]string{"host"}, deps)
+	if code != 0 {
+		t.Fatalf("host exits %d, want 0 (clean shutdown on EOF)", code)
+	}
+}
+
+func TestHostUnsupportedMethod(t *testing.T) {
+	e := newTestEnv(t)
+
+	input := `{"id":"req-1","type":"request","method":"unknown","params":{}}`
+	inputBytes := []byte(input)
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(inputBytes)))
+	stdin := bytes.NewReader(append(lenBuf, inputBytes...))
+
+	stdout := &bytes.Buffer{}
+	deps := e.deps
+	deps.Stdin = stdin
+	deps.Stdout = stdout
+
+	code := Run([]string{"host"}, deps)
+	if code != 0 {
+		t.Fatalf("host exits %d, want 0", code)
+	}
+
+	respLenBuf := make([]byte, 4)
+	if _, err := io.ReadFull(stdout, respLenBuf); err != nil {
+		t.Fatalf("read response length: %v", err)
+	}
+	respLen := binary.LittleEndian.Uint32(respLenBuf)
+	respBuf := make([]byte, respLen)
+	if _, err := io.ReadFull(stdout, respBuf); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(respBuf, &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+
+	if resp["id"] != "req-1" {
+		t.Errorf("id = %v, want req-1", resp["id"])
+	}
+	if resp["type"] != "response" {
+		t.Errorf("type = %v, want response", resp["type"])
+	}
+	errObj, ok := resp["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("error missing or not object: %v", resp["error"])
+	}
+	if errObj["code"] != "E_UNSUPPORTED" {
+		t.Errorf("error code = %v, want E_UNSUPPORTED", errObj["code"])
 	}
 }

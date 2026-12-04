@@ -1,6 +1,7 @@
 package host
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,7 +23,7 @@ const (
 	registryKey     = `Software\Google\Chrome\NativeMessagingHosts\` + HostName
 
 	invalidExtensionID = "error: --extension-id must be 32 characters in a-p"
-	usageLine          = "usage: bmk register --extension-id <id> | bmk unregister | bmk doctor"
+	usageLine          = "usage: bmk register --extension-id <id> | bmk unregister | bmk doctor | bmk host"
 )
 
 var (
@@ -53,6 +54,7 @@ type Deps struct {
 	ExePath  string
 	Stdout   io.Writer
 	Stderr   io.Writer
+	Stdin    io.Reader
 }
 
 // ManifestPath returns the canonical manifest location inside the data dir.
@@ -99,6 +101,8 @@ func Run(args []string, deps Deps) int {
 		return runUnregister(deps)
 	case "doctor":
 		return runDoctor(deps)
+	case "host":
+		return runHost(deps)
 	default:
 		return usage(deps, fmt.Sprintf("unknown command %q", args[0]))
 	}
@@ -274,6 +278,81 @@ func isRegularFile(path string) bool {
 
 func samePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+func runHost(deps Deps) int {
+	stdin := deps.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	stdout := stdout(deps)
+
+	// Read 4-byte length prefix (little-endian)
+	buf := make([]byte, 4)
+	for {
+		_, err := io.ReadFull(stdin, buf)
+		if err == io.EOF {
+			return 0 // Clean shutdown when stdin closes
+		}
+		if err != nil {
+			return fail(deps, fmt.Errorf("read length: %w", err))
+		}
+
+		length := binary.LittleEndian.Uint32(buf)
+		if length > 1024*1024 { // Chrome's 1 MB limit
+			return fail(deps, fmt.Errorf("message too large: %d bytes", length))
+		}
+
+		msgBuf := make([]byte, length)
+		_, err = io.ReadFull(stdin, msgBuf)
+		if err != nil {
+			return fail(deps, fmt.Errorf("read message: %w", err))
+		}
+
+		var req map[string]any
+		if err := json.Unmarshal(msgBuf, &req); err != nil {
+			return fail(deps, fmt.Errorf("unmarshal: %w", err))
+		}
+
+		resp := handleHostRequest(req)
+		respBytes, err := json.Marshal(resp)
+		if err != nil {
+			return fail(deps, fmt.Errorf("marshal response: %w", err))
+		}
+
+		// Write 4-byte length prefix + JSON
+		lenBuf := make([]byte, 4)
+		binary.LittleEndian.PutUint32(lenBuf, uint32(len(respBytes)))
+		if _, err := stdout.Write(lenBuf); err != nil {
+			return fail(deps, fmt.Errorf("write length: %w", err))
+		}
+		if _, err := stdout.Write(respBytes); err != nil {
+			return fail(deps, fmt.Errorf("write response: %w", err))
+		}
+	}
+}
+
+func handleHostRequest(req map[string]any) map[string]any {
+	id, _ := req["id"].(string)
+	method, _ := req["method"].(string)
+
+	if method == "ping" {
+		return map[string]any{
+			"id":      id,
+			"type":    "response",
+			"result":  map[string]string{"extensionVersion": "0.1.0", "chromeVersion": "0.0.0"},
+		}
+	}
+
+	return map[string]any{
+		"id":   id,
+		"type": "response",
+		"error": map[string]any{
+			"code":    "E_UNSUPPORTED",
+			"message": fmt.Sprintf("method %q not supported", method),
+			"data":    map[string]any{},
+		},
+	}
 }
 
 func usage(deps Deps, message string) int {
