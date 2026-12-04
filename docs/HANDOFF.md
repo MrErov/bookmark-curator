@@ -387,12 +387,12 @@ Poseidon invoca `opencode run` y le pasa el prompt por stdin. No añade `--auto`
 
 - Revisar la configuración de permisos de OpenCode para este proyecto.
 - **Modelo obligatorio en esta máquina:** el `opencode.jsonc` global define `models`/`providers` con sintaxis que OpenCode 1.19.5 descarta (`unsupported`), y su `model` por defecto (`nvidia/nvidia/moonshotai/kimi-k3.1-pro`) tiene el prefijo `nvidia/` duplicado, así que no resuelve. Pasar siempre `--model` con un ID de `opencode models`.
-  - `opencode/deepseek-v4.1-flash-free`: el más rápido y el que mejor funciona, pero comparte una cuota gratuita que se agota por ventanas (`AI_APICallError: Free usage limit`). Cuando se agota, el proceso puede quedarse sin emitir salida hasta el timeout de Poseidon (300 s).
-  - `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`: alternativa rápida cuando DeepSeek no tiene cuota.
-  - `nvidia/moonshotai/kimi-k3.1-pro`: mejor calidad, pero lento; puede no terminar en 300 s y sufre 429 intermitentes.
-  - **Regla práctica:** si una fase no produce salida en ~4 min, matar el árbol de procesos y cambiar de modelo o esperar la cuota. Revisar `C:\Users\hp\.local\share\opencode\log\opencode.log` para ver `stream error`.
+  - **No usar el modelo del chat para las fases.** La sesión interactiva y el `opencode run` anidado comparten la misma cuota gratuita de `opencode/*`; lanzar una fase con `opencode/deepseek-v4.1-flash-free` compite con la conversación y produce `Free usage limit` en uno u otro lado. Reservar DeepSeek free para el chat.
+  - `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`: primera opción para fases; rápido cuando NVIDIA no está limitando.
+  - `nvidia/moonshotai/kimi-k3.1-pro`: mejor calidad, pero lento; puede no terminar en los 300 s que impone Poseidon y sufre 429 intermitentes.
+  - **Regla práctica:** si una fase no produce salida en ~4 min, matar el árbol de procesos y cambiar de modelo o esperar. Revisar `C:\Users\hp\.local\share\opencode\log\opencode.log` para ver `stream error` / `429`.
   ```powershell
-  .\scripts\poseidon.ps1 run --phase 1b --executor opencode --model opencode/deepseek-v4.1-flash-free ...
+  .\scripts\poseidon.ps1 run --phase 1b --executor opencode --model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b ...
   ```
   Arreglo de fondo pendiente: corregir `model` en el config global y migrar el bloque `providers` al formato `provider` de la V1.
 - **Pitfall: Poseidon pisa el artefacto con el resumen del agente.** El prompt le dice al agente "escribe tu artefacto en `<ruta>`" y el agente lo hace con sus tools, pero al terminar Poseidon guarda el **mensaje final** (un resumen de 3 líneas) sobre esa misma ruta. Resultado: spec/audit/drift de 97 líneas reemplazado por un párrafo. Ocurrió en Phase 1a.
