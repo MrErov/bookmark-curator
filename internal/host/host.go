@@ -74,13 +74,16 @@ type Deps struct {
 // between the WS client (MCP) and the NM connection (Chrome extension).
 type bridgeState struct {
 	mu            sync.Mutex
+	writeMu       sync.Mutex
 	wsConn        *websocket.Conn
 	wsCancel      context.CancelFunc
 	authenticated bool
+	closed        bool
 	token         string
-	nmWriter      io.Writer
 	listener      net.Listener
 	bridgePath    string
+	requests      chan map[string]any
+	done          chan struct{}
 }
 
 // ManifestPath returns the canonical manifest location inside the data dir.
@@ -218,105 +221,541 @@ func runDoctor(deps Deps) int {
 	return 1
 }
 
+// hostSession serializes Native Messaging I/O and MCP request processing so
+// that exactly one goroutine reads the NM stream at a time.
+type hostSession struct {
+	deps      Deps
+	nmIn      chan map[string]any
+	nmWriteMu sync.Mutex
+	bridge    *bridgeState
+	tree      []any
+	seq       int
+}
+
 func runHost(deps Deps) int {
-	stdin := deps.Stdin
+	s := &hostSession{deps: deps, nmIn: make(chan map[string]any)}
+	go s.readNM()
+	return s.run()
+}
+
+func (s *hostSession) readNM() {
+	defer close(s.nmIn)
+	stdin := s.deps.Stdin
 	if stdin == nil {
 		stdin = os.Stdin
 	}
-	stdout := stdout(deps)
-
-	// Read 4-byte length prefix (little-endian)
-	buf := make([]byte, 4)
 	for {
-		_, err := io.ReadFull(stdin, buf)
-		if err == io.EOF {
-			// Clean shutdown: close bridge if exists
-			if deps.Bridge != nil {
-				deps.Bridge.close()
-			}
-			return 0 // Clean shutdown when stdin closes
-		}
+		msg, err := readNMMessage(stdin)
 		if err != nil {
-			return fail(deps, fmt.Errorf("read length: %w", err))
-		}
-
-		length := binary.LittleEndian.Uint32(buf)
-		if length > 1024*1024 { // Chrome's 1 MB limit
-			return fail(deps, fmt.Errorf("message too large: %d bytes", length))
-		}
-
-		msgBuf := make([]byte, length)
-		_, err = io.ReadFull(stdin, msgBuf)
-		if err != nil {
-			return fail(deps, fmt.Errorf("read message: %w", err))
-		}
-
-		var req map[string]any
-		if err := json.Unmarshal(msgBuf, &req); err != nil {
-			return fail(deps, fmt.Errorf("unmarshal: %w", err))
-		}
-
-		// Handle "hello" message (no id, no method, type="hello")
-		if msgType, _ := req["type"].(string); msgType == "hello" {
-			extID, _ := req["extensionId"].(string)
-			extVersion, _ := req["version"].(string)
-			log.Printf("[host] hello from extension %s v%s", extID, extVersion)
-
-			// Write bridge.json on first hello
-			bridgePath := filepath.Join(deps.AppData, "bridge.json")
-			if err := writeBridgeJSON(bridgePath, extID, extVersion, deps.ExePath); err != nil {
-				return fail(deps, fmt.Errorf("write bridge.json: %w", err))
+			if err != io.EOF {
+				log.Printf("[host] read NM: %v", err)
 			}
-
-			// Start WS server in background
-			go runWSBridge(bridgePath, deps)
-
-			continue
+			return
 		}
+		s.nmIn <- msg
+	}
+}
 
-		// Forward NM message to WS if bridge is authenticated
-		if deps.Bridge != nil && deps.Bridge.isAuthenticated() {
-			if err := deps.Bridge.writeToWS(req); err != nil {
-				log.Printf("[host] forward to WS failed: %v", err)
+func readNMMessage(r io.Reader) (map[string]any, error) {
+	lenBuf := make([]byte, 4)
+	if _, err := io.ReadFull(r, lenBuf); err != nil {
+		return nil, err
+	}
+	length := binary.LittleEndian.Uint32(lenBuf)
+	if length > 1024*1024 {
+		return nil, fmt.Errorf("message too large: %d bytes", length)
+	}
+	msgBuf := make([]byte, length)
+	if _, err := io.ReadFull(r, msgBuf); err != nil {
+		return nil, err
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(msgBuf, &msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+func (s *hostSession) writeNM(msg map[string]any) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(data)))
+
+	s.nmWriteMu.Lock()
+	defer s.nmWriteMu.Unlock()
+
+	out := s.deps.Stdout
+	if out == nil {
+		out = os.Stdout
+	}
+	if _, err := out.Write(lenBuf); err != nil {
+		return err
+	}
+	if _, err := out.Write(data); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *hostSession) run() int {
+	var bridgeReqCh chan map[string]any
+
+	for {
+		select {
+		case msg, ok := <-s.nmIn:
+			if !ok {
+				if s.bridge != nil && s.bridge.hasClient() {
+					s.bridge.close()
+				}
+				return 0
 			}
-		}
-
-		// Handle tree.get method (forward to extension via NM)
-		if method, _ := req["method"].(string); method == "tree.get" {
-			resp := deps.handleTreeGet(req)
-			respBytes, err := json.Marshal(resp)
-			if err != nil {
-				return fail(deps, fmt.Errorf("marshal response: %w", err))
+			s.handleNM(msg)
+			if s.bridge != nil && bridgeReqCh == nil {
+				bridgeReqCh = s.bridge.requests
 			}
-
-			// Write 4-byte length prefix + JSON
-			lenBuf := make([]byte, 4)
-			binary.LittleEndian.PutUint32(lenBuf, uint32(len(respBytes)))
-			if _, err := stdout.Write(lenBuf); err != nil {
-				return fail(deps, fmt.Errorf("write length: %w", err))
+		case req := <-bridgeReqCh:
+			resp := s.process(req)
+			if err := s.bridge.writeToWS(resp); err != nil {
+				log.Printf("[host] write response to WS: %v", err)
 			}
-			if _, err := stdout.Write(respBytes); err != nil {
-				return fail(deps, fmt.Errorf("write response: %w", err))
-			}
-			continue
-		}
-
-		resp := handleHostRequest(req)
-		respBytes, err := json.Marshal(resp)
-		if err != nil {
-			return fail(deps, fmt.Errorf("marshal response: %w", err))
-		}
-
-		// Write 4-byte length prefix + JSON
-		lenBuf := make([]byte, 4)
-		binary.LittleEndian.PutUint32(lenBuf, uint32(len(respBytes)))
-		if _, err := stdout.Write(lenBuf); err != nil {
-			return fail(deps, fmt.Errorf("write length: %w", err))
-		}
-		if _, err := stdout.Write(respBytes); err != nil {
-			return fail(deps, fmt.Errorf("write response: %w", err))
 		}
 	}
+}
+
+func (s *hostSession) handleNM(msg map[string]any) {
+	msgType, _ := msg["type"].(string)
+	if msgType == "hello" {
+		s.startBridge(msg)
+		return
+	}
+	if msgType == "response" {
+		if s.bridge != nil && s.bridge.isAuthenticated() {
+			if err := s.bridge.writeToWS(msg); err != nil {
+				log.Printf("[host] forward NM response: %v", err)
+			}
+		}
+		return
+	}
+
+	// Direct mode: a request arriving on the NM stream (tests / CLI).
+	resp := s.process(msg)
+	if err := s.writeNM(resp); err != nil {
+		log.Printf("[host] write NM response: %v", err)
+	}
+}
+
+func (s *hostSession) startBridge(hello map[string]any) {
+	extID, _ := hello["extensionId"].(string)
+	extVersion, _ := hello["version"].(string)
+	log.Printf("[host] hello from extension %s v%s", extID, extVersion)
+
+	bridgePath := filepath.Join(s.deps.AppData, "bridge.json")
+	if err := writeBridgeJSON(bridgePath, extID, extVersion, s.deps.ExePath); err != nil {
+		log.Printf("[host] write bridge.json: %v", err)
+		return
+	}
+
+	state := &bridgeState{
+		bridgePath: bridgePath,
+		requests:   make(chan map[string]any),
+		done:       make(chan struct{}),
+	}
+	s.bridge = state
+	go runWSBridge(bridgePath, s.deps, state)
+}
+
+// requestNM sends one request to the extension and waits for its response.
+// Only the session goroutine may call it, which keeps the NM stream single-reader.
+func (s *hostSession) requestNM(req map[string]any) map[string]any {
+	reqID, _ := req["id"].(string)
+	if err := s.writeNM(req); err != nil {
+		return s.errorResponse(reqID, "E_CHROME", fmt.Sprintf("write to NM: %v", err))
+	}
+
+	for {
+		select {
+		case msg, ok := <-s.nmIn:
+			if !ok {
+				return s.errorResponse(reqID, "E_NO_BRIDGE", "bridge closed during request")
+			}
+			msgID, _ := msg["id"].(string)
+			msgType, _ := msg["type"].(string)
+			if msgID == reqID && msgType == "response" {
+				return msg
+			}
+			// Unexpected traffic while waiting: keep the bridge consistent.
+			s.handleUnsolicited(msg)
+		case <-time.After(10 * time.Second):
+			return s.errorResponse(reqID, "E_TIMEOUT", "extension response timeout")
+		}
+	}
+}
+
+func (s *hostSession) handleUnsolicited(msg map[string]any) {
+	msgType, _ := msg["type"].(string)
+	if msgType == "hello" {
+		s.startBridge(msg)
+		return
+	}
+	if s.bridge != nil && s.bridge.isAuthenticated() {
+		_ = s.bridge.writeToWS(msg)
+	}
+}
+
+func (s *hostSession) nextID(base string) string {
+	s.seq++
+	return fmt.Sprintf("%s#%d", base, s.seq)
+}
+
+func (s *hostSession) errorResponse(id, code, message string) map[string]any {
+	return map[string]any{
+		"id":   id,
+		"type": "response",
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
+			"data":    map[string]any{},
+		},
+	}
+}
+
+func (s *hostSession) process(req map[string]any) map[string]any {
+	id, _ := req["id"].(string)
+	method, _ := req["method"].(string)
+	params, _ := req["params"].(map[string]any)
+	if params == nil {
+		params = map[string]any{}
+	}
+
+	switch method {
+	case "ping":
+		return map[string]any{
+			"id":     id,
+			"type":   "response",
+			"result": map[string]string{"extensionVersion": "0.1.0", "chromeVersion": "0.0.0"},
+		}
+	case "tree.get":
+		return s.handleTreeGet(id, params)
+	case "list", "get":
+		return s.handleListGet(id, method, params)
+	case "search":
+		return s.handleSearch(id, params)
+	default:
+		return s.errorResponse(id, "E_UNSUPPORTED", fmt.Sprintf("method %q not supported", method))
+	}
+}
+
+func (s *hostSession) handleTreeGet(id string, params map[string]any) map[string]any {
+	nmParams := map[string]any{}
+	if subtreePath, ok := params["subtreePath"].(string); ok && subtreePath != "" {
+		nmParams["subtreePath"] = subtreePath
+	}
+
+	resp := s.requestNM(map[string]any{
+		"id":     s.nextID(id),
+		"type":   "request",
+		"method": "tree.get",
+		"params": nmParams,
+	})
+	if resp["error"] != nil {
+		resp["id"] = id
+		return resp
+	}
+
+	result, ok := resp["result"].(map[string]any)
+	if !ok {
+		return s.errorResponse(id, "E_CHROME", "invalid tree response")
+	}
+	rawTree, ok := result["tree"].([]any)
+	if !ok {
+		return s.errorResponse(id, "E_CHROME", "invalid tree response")
+	}
+
+	subtreePath, _ := params["subtreePath"].(string)
+	tree, counts, snapshotId := s.deps.processTree(rawTree, subtreePath)
+
+	return map[string]any{
+		"id":   id,
+		"type": "response",
+		"result": map[string]any{
+			"tree":          tree,
+			"counts":        counts,
+			"schemaVersion": "1",
+			"snapshotId":    snapshotId,
+		},
+	}
+}
+
+func (s *hostSession) handleListGet(id, method string, params map[string]any) map[string]any {
+	nmParams := map[string]any{}
+
+	pathVal, pathExists := params["path"]
+	if pathExists {
+		path, ok := pathVal.(string)
+		if !ok || path == "" {
+			return s.errorResponse(id, "E_INVALID", "path must be a string")
+		}
+		parts, err := parsePath(path)
+		if err != nil {
+			return s.errorResponse(id, "E_INVALID", err.Error())
+		}
+		tree, errResp := s.ensureTree(id)
+		if errResp != nil {
+			return errResp
+		}
+		nodeID, ok := resolvePath(tree, parts, method == "get")
+		if !ok {
+			if method == "list" {
+				return s.errorResponse(id, "E_NOT_FOUND", "folder not found: "+path)
+			}
+			return s.errorResponse(id, "E_NOT_FOUND", "path not found: "+path)
+		}
+		if method == "list" {
+			nmParams["folderId"] = nodeID
+		} else {
+			nmParams["id"] = nodeID
+		}
+	} else if method == "list" {
+		folderID, _ := params["folderId"].(string)
+		if folderID == "" {
+			return s.errorResponse(id, "E_INVALID", "folderId is required")
+		}
+		nmParams["folderId"] = folderID
+	} else {
+		nodeID, _ := params["id"].(string)
+		if nodeID == "" {
+			return s.errorResponse(id, "E_INVALID", "id is required")
+		}
+		nmParams["id"] = nodeID
+	}
+
+	resp := s.requestNM(map[string]any{
+		"id":     s.nextID(id),
+		"type":   "request",
+		"method": method,
+		"params": nmParams,
+	})
+	resp["id"] = id
+	return resp
+}
+
+func (s *hostSession) handleSearch(id string, params map[string]any) map[string]any {
+	query, _ := params["query"].(string)
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return s.errorResponse(id, "E_INVALID", "query must not be empty")
+	}
+
+	limit := 50
+	if v, ok := params["limit"].(float64); ok {
+		limit = int(v)
+	} else if params["limit"] != nil {
+		limit = 50
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	// Fetch tree first for parentPath enrichment (per-request, no cache)
+	var index map[string]string
+	tree, errResp := s.ensureTree(id)
+	if errResp != nil {
+		// Propagate E_NO_BRIDGE (NM EOF); for E_CHROME, continue with nil index
+		if err, ok := errResp["error"].(map[string]any); ok {
+			if err["code"] == "E_NO_BRIDGE" {
+				errResp["id"] = id
+				return errResp
+			}
+		}
+		index = nil
+	} else {
+		index = make(map[string]string)
+		buildPathIndex(rootChildren(tree), "", index)
+	}
+
+	resp := s.requestNM(map[string]any{
+		"id":     s.nextID(id),
+		"type":   "request",
+		"method": "search",
+		"params": map[string]any{"query": query, "limit": limit},
+	})
+	if resp["error"] != nil {
+		resp["id"] = id
+		return resp
+	}
+
+	result, ok := resp["result"].(map[string]any)
+	if !ok {
+		return s.errorResponse(id, "E_CHROME", "invalid search response")
+	}
+	matches, _ := result["matches"].([]any)
+
+	for _, m := range matches {
+		match, _ := m.(map[string]any)
+		node, _ := match["node"].(map[string]any)
+		parentID, _ := node["parentId"].(string)
+		if parentID == "0" {
+			match["parentPath"] = ""
+			continue
+		}
+		if index != nil {
+			if parentPath, ok := index[parentID]; ok {
+				match["parentPath"] = parentPath
+				continue
+			}
+		}
+		match["parentPath"] = nil
+	}
+
+	return map[string]any{
+		"id":   id,
+		"type": "response",
+		"result": map[string]any{
+			"matches": matches,
+			"total":   result["total"],
+		},
+	}
+}
+
+// ensureTree fetches the US-004 tree for this request (no caching across requests).
+func (s *hostSession) ensureTree(id string) ([]any, map[string]any) {
+	resp := s.handleTreeGet(s.nextID(id), map[string]any{})
+	if resp["error"] != nil {
+		resp["id"] = id
+		return nil, resp
+	}
+	result, ok := resp["result"].(map[string]any)
+	if !ok {
+		return nil, s.errorResponse(id, "E_CHROME", "invalid tree response")
+	}
+	rawTree, ok := result["tree"].([]any)
+	if !ok {
+		return nil, s.errorResponse(id, "E_CHROME", "invalid tree response")
+	}
+	return rawTree, nil
+}
+
+func parsePath(path string) ([]string, error) {
+	if path == "" || path == "/" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(path, "/") {
+		return nil, errors.New("path must start with /")
+	}
+
+	var parts []string
+	var cur strings.Builder
+	for i := 1; i < len(path); i++ {
+		c := path[i]
+		switch c {
+		case '\\':
+			if i+1 >= len(path) {
+				return nil, errors.New("invalid path escape")
+			}
+			next := path[i+1]
+			if next != '/' && next != '\\' {
+				return nil, errors.New("invalid path escape")
+			}
+			cur.WriteByte(next)
+			i++
+		case '/':
+			if cur.Len() == 0 {
+				return nil, errors.New("empty path segment")
+			}
+			parts = append(parts, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if cur.Len() == 0 {
+		return nil, errors.New("empty path segment")
+	}
+	parts = append(parts, cur.String())
+	return parts, nil
+}
+
+func rootChildren(tree []any) []any {
+	if len(tree) == 1 {
+		if node, ok := tree[0].(map[string]any); ok {
+			if id, _ := node["id"].(string); id == "0" {
+				children, _ := node["children"].([]any)
+				return children
+			}
+		}
+	}
+	return tree
+}
+
+func resolvePath(tree []any, parts []string, allowLeafBookmark bool) (string, bool) {
+	nodes := rootChildren(tree)
+	current := "0"
+
+	for i, part := range parts {
+		last := i == len(parts)-1
+		found := false
+		for _, n := range nodes {
+			node, ok := n.(map[string]any)
+			if !ok {
+				continue
+			}
+			url, hasURL := node["url"]
+			isBookmark := hasURL && url != nil
+			if isBookmark && !(allowLeafBookmark && last) {
+				continue
+			}
+			title, _ := node["title"].(string)
+			if title != part {
+				continue
+			}
+			current, _ = node["id"].(string)
+			nodes, _ = node["children"].([]any)
+			found = true
+			break
+		}
+		if !found {
+			return "", false
+		}
+	}
+	return current, true
+}
+
+func buildPathIndex(nodes []any, prefix string, index map[string]string) {
+	for _, n := range nodes {
+		node, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := node["id"].(string)
+		title, _ := node["title"].(string)
+
+		if url, isBookmark := node["url"]; isBookmark && url != nil {
+			index[id] = prefix
+			continue
+		}
+
+		// Folder with empty title cannot be addressed by path; skip it and its children.
+		if title == "" {
+			continue
+		}
+
+		path := prefix + "/" + escapePathSegment(title)
+		index[id] = path
+		if children, ok := node["children"].([]any); ok {
+			buildPathIndex(children, path, index)
+		}
+	}
+}
+
+func escapePathSegment(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `/`, `\/`)
 }
 
 func runMCP(deps Deps) int {
@@ -372,8 +811,8 @@ func runMCP(deps Deps) int {
 
 	// Authenticate
 	authMsg := map[string]any{
-		"type":           "auth",
-		"token":          token,
+		"type":            "auth",
+		"token":           token,
 		"protocolVersion": 1,
 	}
 	if err := conn.WriteJSON(authMsg); err != nil {
@@ -535,9 +974,9 @@ func handleHostRequest(req map[string]any) map[string]any {
 
 	if method == "ping" {
 		return map[string]any{
-			"id":      id,
-			"type":    "response",
-			"result":  map[string]string{"extensionVersion": "0.1.0", "chromeVersion": "0.0.0"},
+			"id":     id,
+			"type":   "response",
+			"result": map[string]string{"extensionVersion": "0.1.0", "chromeVersion": "0.0.0"},
 		}
 	}
 
@@ -632,10 +1071,10 @@ func (e *Deps) handleTreeGet(req map[string]any) map[string]any {
 		"id":   id,
 		"type": "response",
 		"result": map[string]any{
-			"tree":         tree,
-			"counts":       counts,
+			"tree":          tree,
+			"counts":        counts,
 			"schemaVersion": "1",
-			"snapshotId":   snapshotId,
+			"snapshotId":    snapshotId,
 		},
 	}
 }
@@ -774,8 +1213,8 @@ func writeBridgeJSON(path, extID, extVersion, exePath string) error {
 	return os.Rename(tmpPath, path)
 }
 
-func runWSBridge(bridgePath string, deps Deps) {
-	// Read bridge.json to get token
+func runWSBridge(bridgePath string, deps Deps, state *bridgeState) {
+	// Read bridge.json to get the token generated for this host session.
 	data, err := os.ReadFile(bridgePath)
 	if err != nil {
 		log.Printf("[host] read bridge.json for WS: %v", err)
@@ -786,9 +1225,9 @@ func runWSBridge(bridgePath string, deps Deps) {
 		log.Printf("[host] unmarshal bridge.json for WS: %v", err)
 		return
 	}
-	token := bridge["token"].(string)
+	token, _ := bridge["token"].(string)
 
-	// Start WS server on ephemeral port
+	// Start WS server on an ephemeral loopback port.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		log.Printf("[host] WS listen: %v", err)
@@ -797,35 +1236,23 @@ func runWSBridge(bridgePath string, deps Deps) {
 	port := listener.Addr().(*net.TCPAddr).Port
 	log.Printf("[host] WS listening on 127.0.0.1:%d", port)
 
-	// Update bridge.json with port
 	if err := updateBridgePort(bridgePath, port); err != nil {
 		log.Printf("[host] update bridge port: %v", err)
-		listener.Close()
+		_ = listener.Close()
 		return
 	}
 
-	// Create bridge state and attach to deps for NM->WS forwarding
-	state := &bridgeState{
-		token:      token,
-		nmWriter:   deps.Stdout,
-		listener:   listener,
-		bridgePath: bridgePath,
+	state.mu.Lock()
+	state.token = token
+	state.listener = listener
+	state.mu.Unlock()
+
+	server := &http.Server{Handler: http.HandlerFunc(state.handleWSConnection)}
+	if err := server.Serve(listener); err != nil &&
+		!errors.Is(err, http.ErrServerClosed) &&
+		!errors.Is(err, net.ErrClosed) {
+		log.Printf("[host] WS server stopped: %v", err)
 	}
-	deps.Bridge = state
-
-	// Accept connections in background
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go state.handleWSConnection(conn)
-		}
-	}()
-
-	// Note: The main loop handles stdin EOF and will signal shutdown.
-	// For tests, we just start the server and return.
 }
 
 // updateBridgePort updates the port field in bridge.json atomically
@@ -847,51 +1274,32 @@ func updateBridgePort(bridgePath string, port int) error {
 	return os.WriteFile(bridgePath, newData, 0o600)
 }
 
-func (s *bridgeState) handleWSConnection(conn net.Conn) {
-	s.mu.Lock()
-	if s.wsConn != nil {
-		s.mu.Unlock()
-		conn.Close()
-		return
-	}
-
-	// Upgrade to WebSocket using gorilla/websocket
+func (s *bridgeState) handleWSConnection(w http.ResponseWriter, r *http.Request) {
 	upgrader := websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool { return true }, // localhost only
+		CheckOrigin:     func(r *http.Request) bool { return true }, // loopback only
 		ReadBufferSize:  4096,
 		WriteBufferSize: 4096,
 	}
 
-	// Create a fake HTTP request for the upgrade
-	// We need to construct a minimal HTTP request to satisfy the upgrader
-	req, err := http.NewRequest("GET", "/", nil)
-	if err != nil {
-		log.Printf("[bridge] failed to create HTTP request: %v", err)
-		s.mu.Unlock()
-		conn.Close()
+	s.mu.Lock()
+	busy := s.wsConn != nil
+	s.mu.Unlock()
+	if busy {
+		http.Error(w, "bridge already connected", http.StatusConflict)
 		return
 	}
-	req.Header.Set("Upgrade", "websocket")
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-	req.Header.Set("Sec-WebSocket-Version", "13")
 
-	// Use a custom response writer that wraps the net.Conn
-	rw := &wsResponseWriter{conn: conn, header: http.Header{}}
-
-	wsConn, err := upgrader.Upgrade(rw, req, nil)
+	wsConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[bridge] WS upgrade failed: %v", err)
-		s.mu.Unlock()
-		conn.Close()
 		return
 	}
 
+	s.mu.Lock()
 	s.wsConn = wsConn
-	s.wsCancel = func() {}
 	s.mu.Unlock()
 
-	// Read first message (must be auth)
+	// First message must be auth.
 	_, msg, err := wsConn.ReadMessage()
 	if err != nil {
 		log.Printf("[bridge] auth read failed: %v", err)
@@ -904,15 +1312,18 @@ func (s *bridgeState) handleWSConnection(conn net.Conn) {
 		s.sendErrorAndClose("invalid auth message")
 		return
 	}
-
 	if authMsg["type"] != "auth" {
 		s.sendErrorAndClose("first message must be auth")
 		return
 	}
 
+	s.mu.Lock()
+	wantToken := s.token
+	s.mu.Unlock()
+
 	providedToken, _ := authMsg["token"].(string)
 	protoVer, _ := authMsg["protocolVersion"].(float64)
-	if providedToken != s.token {
+	if providedToken != wantToken {
 		s.sendErrorAndClose("invalid token")
 		return
 	}
@@ -925,17 +1336,14 @@ func (s *bridgeState) handleWSConnection(conn net.Conn) {
 	s.authenticated = true
 	s.mu.Unlock()
 
-	// Send auth_ok
-	authOk := map[string]any{"type": "auth_ok", "protocolVersion": 1}
-	authOkData, _ := json.Marshal(authOk)
-	if err := wsConn.WriteMessage(websocket.TextMessage, authOkData); err != nil {
+	if err := s.writeToWS(map[string]any{"type": "auth_ok", "protocolVersion": 1}); err != nil {
 		log.Printf("[bridge] auth_ok write failed: %v", err)
 		s.close()
 		return
 	}
 	log.Printf("[bridge] MCP authenticated")
 
-	// Read loop
+	// Read loop: hand every request to the host session for processing.
 	for {
 		_, msg, err := wsConn.ReadMessage()
 		if err != nil {
@@ -953,44 +1361,21 @@ func (s *bridgeState) handleWSConnection(conn net.Conn) {
 			continue
 		}
 
-		// Forward to NM (stdout)
-		if err := s.writeToNM(req); err != nil {
-			log.Printf("[bridge] write to NM failed: %v", err)
-			break
+		select {
+		case s.requests <- req:
+		case <-s.done:
+			return
 		}
 	}
 
 	s.close()
 }
 
-func (s *bridgeState) forwardWSToNM(ctx context.Context) {
-	// This is a placeholder - in the full implementation, we'd need a way
-	// to read from NM and forward to WS. For now, the main loop handles NM->WS.
-}
-
-func (s *bridgeState) writeToNM(req map[string]any) error {
+// hasClient reports whether a WebSocket client is currently attached.
+func (s *bridgeState) hasClient() bool {
 	s.mu.Lock()
-	writer := s.nmWriter
-	s.mu.Unlock()
-
-	if writer == nil {
-		return nil
-	}
-
-	data, err := json.Marshal(req)
-	if err != nil {
-		return err
-	}
-
-	lenBuf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(lenBuf, uint32(len(data)))
-	if _, err := writer.Write(lenBuf); err != nil {
-		return err
-	}
-	if _, err := writer.Write(data); err != nil {
-		return err
-	}
-	return nil
+	defer s.mu.Unlock()
+	return s.wsConn != nil
 }
 
 func (s *bridgeState) isAuthenticated() bool {
@@ -999,25 +1384,15 @@ func (s *bridgeState) isAuthenticated() bool {
 	return s.authenticated
 }
 
-// wsResponseWriter wraps a net.Conn to satisfy http.ResponseWriter for websocket upgrade
-type wsResponseWriter struct {
-	conn   net.Conn
-	header http.Header
-}
-
-func (rw *wsResponseWriter) Header() http.Header {
-	return rw.header
-}
-
-func (rw *wsResponseWriter) Write(buf []byte) (int, error) {
-	return rw.conn.Write(buf)
-}
-
-func (rw *wsResponseWriter) WriteHeader(statusCode int) {
-	// Status is written by the upgrader; we just pass through
-}
-
 func (s *bridgeState) writeToWS(req map[string]any) error {
+	data, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	s.mu.Lock()
 	wsConn := s.wsConn
 	s.mu.Unlock()
@@ -1026,27 +1401,12 @@ func (s *bridgeState) writeToWS(req map[string]any) error {
 		return nil
 	}
 
-	data, err := json.Marshal(req)
-	if err != nil {
-		return err
-	}
-
 	return wsConn.WriteMessage(websocket.TextMessage, data)
 }
 
 func (s *bridgeState) sendErrorAndClose(errMsg string) {
-	s.mu.Lock()
-	wsConn := s.wsConn
-	s.mu.Unlock()
-
-	if wsConn != nil {
-		errResp := map[string]any{
-			"type":  "auth_fail",
-			"error": errMsg,
-		}
-		data, _ := json.Marshal(errResp)
-		_ = wsConn.WriteMessage(websocket.TextMessage, data)
-		wsConn.Close()
+	if err := s.writeToWS(map[string]any{"type": "auth_fail", "error": errMsg}); err != nil {
+		log.Printf("[bridge] auth_fail write failed: %v", err)
 	}
 	s.close()
 }
@@ -1055,6 +1415,13 @@ func (s *bridgeState) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if s.done != nil {
+		close(s.done)
+	}
 	if s.wsCancel != nil {
 		s.wsCancel()
 	}

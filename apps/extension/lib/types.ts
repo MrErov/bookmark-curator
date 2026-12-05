@@ -57,6 +57,54 @@ export interface BookmarkTreeNode {
   title: string;
   url?: string;
   dateAdded?: string;
-  dateModified?: string;
   children?: BookmarkTreeNode[];
+}
+
+export interface ListRequest extends NativeMessage {
+  method: 'list';
+  params: {
+    folderId: string;
+  };
+}
+
+export interface ListResponse extends NativeMessage {
+  result?: {
+    children: BookmarkTreeNode[];
+    counts: {
+      folders: number;
+      bookmarks: number;
+      total: number;
+    };
+  };
+}
+
+export interface GetRequest extends NativeMessage {
+  method: 'get';
+  params: {
+    id: string;
+  };
+}
+
+export interface GetResponse extends NativeMessage {
+  result?: {
+    node: BookmarkTreeNode;
+  };
+}
+
+export interface SearchRequest extends NativeMessage {
+  method: 'search';
+  params: {
+    query: string;
+    limit?: number;
+  };
+}
+
+export interface SearchResponse extends NativeMessage {
+  result?: {
+    matches: Array<{
+      node: BookmarkTreeNode;
+      parentPath: string;
+    }>;
+    total: number;
+  };
 }

@@ -1,4 +1,4 @@
-import type { PingRequest, PingResponse, NativeMessage, HelloMessage, TreeGetRequest, TreeGetResponse, BookmarkTreeNode } from './types';
+import type { PingRequest, PingResponse, NativeMessage, HelloMessage, TreeGetRequest, TreeGetResponse, BookmarkTreeNode, ListRequest, ListResponse, GetRequest, GetResponse, SearchRequest, SearchResponse } from './types';
 
 const HOST_NAME = 'com.bookmarkcurator.host';
 
@@ -45,6 +45,21 @@ export function handleMessage(msg: NativeMessage): void {
   // Handle tree.get request from host
   if (msg.type === 'request' && msg.method === 'tree.get') {
     handleTreeGet(msg);
+  }
+
+  // Handle list request from host
+  if (msg.type === 'request' && msg.method === 'list') {
+    handleList(msg);
+  }
+
+  // Handle get request from host
+  if (msg.type === 'request' && msg.method === 'get') {
+    handleGet(msg);
+  }
+
+  // Handle search request from host
+  if (msg.type === 'request' && msg.method === 'search') {
+    handleSearch(msg);
   }
 }
 
@@ -93,6 +108,180 @@ async function handleTreeGet(msg: NativeMessage): Promise<void> {
   }
 }
 
+// Handle list request from host
+async function handleList(msg: NativeMessage): Promise<void> {
+  if (!port) {
+    console.error('[Bookmark Curator] No port to respond to list');
+    return;
+  }
+
+  const requestId = msg.id || '';
+  const params = (msg.params as { folderId?: string }) || {};
+
+  try {
+    const folderId = params.folderId;
+    if (!folderId) {
+      throw new Error('folderId is required');
+    }
+
+    // Verify folderId exists and is a folder
+    const nodes = await chrome.bookmarks.get(folderId);
+    if (!nodes.length) {
+      throw new Error('Bookmark not found');
+    }
+    if (nodes[0].url !== undefined) {
+      throw new Error(`not a folder: ${folderId}`);
+    }
+
+    const children = await chrome.bookmarks.getChildren(folderId);
+    const convertedChildren = children.map(child => {
+      return {
+        id: child.id,
+        parentId: child.parentId || null,
+        index: child.index ?? 0,
+        title: child.title,
+        url: child.url,
+        dateAdded: child.dateAdded?.toString(),
+        children: undefined,
+      };
+    });
+
+    const counts = {
+      folders: convertedChildren.filter(c => c.url === undefined).length,
+      bookmarks: convertedChildren.filter(c => c.url !== undefined).length,
+      total: convertedChildren.length,
+    };
+
+    const response: ListResponse = {
+      id: requestId,
+      type: 'response',
+      result: { children: convertedChildren, counts },
+    };
+    port.postMessage(response);
+  } catch (error) {
+    const errorResponse: ListResponse = {
+      id: requestId,
+      type: 'response',
+      error: {
+        code: 'E_CHROME',
+        message: error instanceof Error ? error.message : 'Failed to list children',
+        data: {},
+      },
+    };
+    port.postMessage(errorResponse);
+  }
+}
+
+// Handle get request from host
+async function handleGet(msg: NativeMessage): Promise<void> {
+  if (!port) {
+    console.error('[Bookmark Curator] No port to respond to get');
+    return;
+  }
+
+  const requestId = msg.id || '';
+  const params = (msg.params as { id?: string }) || {};
+
+  try {
+    const id = params.id;
+    if (!id) {
+      throw new Error('id is required');
+    }
+
+    const nodes = await chrome.bookmarks.get(id);
+    if (!nodes.length) {
+      throw new Error('Bookmark not found');
+    }
+    const node = nodes[0];
+
+    const convertedNode = {
+      id: node.id,
+      parentId: node.parentId || null,
+      index: node.index ?? 0,
+      title: node.title,
+      url: node.url,
+      dateAdded: node.dateAdded?.toString(),
+    };
+
+    const response: GetResponse = {
+      id: requestId,
+      type: 'response',
+      result: { node: convertedNode },
+    };
+    port.postMessage(response);
+  } catch (error) {
+    const errorResponse: GetResponse = {
+      id: requestId,
+      type: 'response',
+      error: {
+        code: 'E_CHROME',
+        message: error instanceof Error ? error.message : 'Failed to get bookmark',
+        data: {},
+      },
+    };
+    port.postMessage(errorResponse);
+  }
+}
+
+// Handle search request from host
+async function handleSearch(msg: NativeMessage): Promise<void> {
+  if (!port) {
+    console.error('[Bookmark Curator] No port to respond to search');
+    return;
+  }
+
+  const requestId = msg.id || '';
+  const params = (msg.params as { query?: string; limit?: number }) || {};
+
+  try {
+    const query = params.query?.trim();
+    if (!query) {
+      throw new Error('query must not be empty');
+    }
+
+    const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
+
+    // Chrome's bookmarks.search does not support a `limit` option; passing one
+    // makes the API reject the query object. Search once and slice the page.
+    const allMatches = await chrome.bookmarks.search({ query });
+    const total = allMatches.length;
+
+    const pageMatches = allMatches.slice(0, limit);
+
+    const convertedMatches = pageMatches.map(match => {
+      return {
+        node: {
+          id: match.id,
+          parentId: match.parentId || null,
+          index: match.index ?? 0,
+          title: match.title,
+          url: match.url,
+          dateAdded: match.dateAdded?.toString(),
+        },
+        parentPath: null,
+      };
+    });
+
+    const response: SearchResponse = {
+      id: requestId,
+      type: 'response',
+      result: { matches: convertedMatches, total: allMatches.length },
+    };
+    port.postMessage(response);
+  } catch (error) {
+    const errorResponse: SearchResponse = {
+      id: requestId,
+      type: 'response',
+      error: {
+        code: 'E_CHROME',
+        message: error instanceof Error ? error.message : 'Failed to search bookmarks',
+        data: {},
+      },
+    };
+    port.postMessage(errorResponse);
+  }
+}
+
 function convertBookmarkTree(nodes: chrome.bookmarks.BookmarkTreeNode[]): BookmarkTreeNode[] {
   return nodes.map(node => ({
     id: node.id,
@@ -101,7 +290,6 @@ function convertBookmarkTree(nodes: chrome.bookmarks.BookmarkTreeNode[]): Bookma
     title: node.title,
     url: node.url,
     dateAdded: node.dateAdded?.toString(),
-    dateModified: node.dateModified?.toString(),
     children: node.children ? convertBookmarkTree(node.children) : undefined,
   }));
 }
